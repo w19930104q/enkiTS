@@ -367,6 +367,10 @@ ENKITS_API void                enkiWaitForCompletable( enkiTaskScheduler* pETS_,
 // Only wait for child tasks of the current task otherwise a deadlock could occur.
 ENKITS_API void                enkiWaitForCompletablePriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int maxPriority_ );
 
+// Cancel a submitted task and all tasks depending on it. Running work finishes, while queued and
+// dependency-waiting work does not run. Returns 1 if this call requested cancellation, otherwise 0.
+ENKITS_API int                 enkiCancelCompletable( enkiTaskScheduler* pETS_, enkiCompletable* pTask_ );
+
 
 /* ----------------------------   Dependencies  ---------------------------- */
 // Create an enkiDependency, used to set dependencies between tasks

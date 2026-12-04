@@ -109,8 +109,19 @@ namespace enki
     class ICompletable
     {
     public:
+        enum CompletableState : int32_t
+        {
+            COMPLETABLE_IDLE      = 0,
+            COMPLETABLE_WAITING   = 1,
+            COMPLETABLE_SCHEDULED = 2,
+        };
+
         bool    GetIsComplete() const {
             return 0 == m_RunningCount.load( std::memory_order_acquire );
+        }
+
+        bool    GetIsCanceled() const {
+            return m_bCanceled.load( std::memory_order_acquire );
         }
 
         virtual ~ICompletable();
@@ -135,6 +146,8 @@ namespace enki
         friend class                   TaskScheduler;
         friend class                   Dependency;
         std::atomic<int32_t>           m_RunningCount               = {0};
+        std::atomic<int32_t>           m_State                      = {COMPLETABLE_IDLE};
+        std::atomic<bool>              m_bCanceled                  = {false};
         std::atomic<int32_t>           m_DependenciesCompletedCount = {0};
         int32_t                        m_DependenciesCount          = 0;
         mutable std::atomic<int32_t>   m_WaitingForTaskCount        = {0};
@@ -340,6 +353,13 @@ namespace enki
         // Pinned tasks can be added from any thread
         ENKITS_API void            AddPinnedTask( IPinnedTask* pTask_ );
 
+        // Cancel a submitted task and propagate the cancellation to all dependent tasks.
+        // Calling this on a task which is not submitted has no effect and returns false.
+        // Running partitions are allowed to finish; queued partitions and tasks waiting on
+        // dependencies do not run. WaitforTask returns once all running work has completed.
+        // The dependency graph must not be modified concurrently with cancellation.
+        ENKITS_API bool            CancelTask( ICompletable* pCompletable_ );
+
         // This function will run any IPinnedTask* for current thread, but not run other
         // Main thread should call this or use a wait to ensure its tasks are run.
         ENKITS_API void            RunPinnedTasks();
@@ -451,6 +471,9 @@ namespace enki
         void        WakeThreadsForTaskCompletion();
         bool        WakeSuspendedThreadsWithPinnedTasks( uint32_t threadNum_ );
         void        InitDependencies( ICompletable* pCompletable_  );
+        bool        BeginScheduling( ICompletable* pCompletable_ );
+        void        CompleteCanceledTask( ICompletable* pCompletable_, uint32_t threadNum_ );
+        void        CancelDependencies( ICompletable* pCompletable_, uint32_t threadNum_ );
         inline bool GetIsRunningInt() const { return m_bRunning.load( std::memory_order_acquire ); }
 
         ENKITS_API void TaskComplete( ICompletable* pTask_, bool bWakeThreads_, uint32_t threadNum_ );
@@ -495,8 +518,11 @@ namespace enki
 
     inline void ICompletable::OnDependenciesComplete( TaskScheduler* pTaskScheduler_, uint32_t threadNum_ )
     {
-        m_RunningCount.fetch_sub( 1, std::memory_order_acq_rel );
-        pTaskScheduler_->TaskComplete( this, true, threadNum_ );
+        if( !m_bCanceled.load( std::memory_order_acquire ) )
+        {
+            m_RunningCount.fetch_sub( 1, std::memory_order_acq_rel );
+            pTaskScheduler_->TaskComplete( this, true, threadNum_ );
+        }
     }
 
     inline void ITaskSet::OnDependenciesComplete( TaskScheduler* pTaskScheduler_, uint32_t threadNum_ )

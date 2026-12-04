@@ -588,6 +588,16 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
         // update hint, will preserve value unless actually got task from another thread.
         hintPipeToCheck_io_ = threadToCheck;
 
+        if( subTask.pTask->m_bCanceled.load( std::memory_order_acquire ) )
+        {
+            int prevCount = subTask.pTask->m_RunningCount.fetch_sub( 1, std::memory_order_acq_rel );
+            if( gc_TaskStartCount == prevCount )
+            {
+                TaskComplete( subTask.pTask, true, threadNum_ );
+            }
+            return true;
+        }
+
         uint32_t partitionSize = subTask.partition.end - subTask.partition.start;
         if( subTask.pTask->m_RangeToRun < partitionSize )
         {
@@ -636,10 +646,17 @@ void TaskScheduler::TaskComplete( ICompletable* pTask_, bool bWakeThreads_, uint
 
     // Do not access pTask_ below this line unless we have dependencies.
     pTask_->m_RunningCount.store( 0, std::memory_order_release );
+    pTask_->m_State.store( ICompletable::COMPLETABLE_IDLE, std::memory_order_release );
 
     if( bCallWakeThreads )
     {
         WakeThreadsForTaskCompletion();
+    }
+
+    if( pTask_->m_bCanceled.load( std::memory_order_acquire ) )
+    {
+        CancelDependencies( pTask_, threadNum_ );
+        return;
     }
 
     while( pDependent )
@@ -650,17 +667,36 @@ void TaskScheduler::TaskComplete( ICompletable* pTask_, bool bWakeThreads_, uint
         // get temp copy of pDependent so OnDependenciesComplete can delete task if needed.
         Dependency* pDependentCurr = pDependent;
         pDependent                 = pDependent->pNext;
-        int32_t prevDeps = pDependentCurr->pTaskToRunOnCompletion->m_DependenciesCompletedCount.fetch_add( 1, std::memory_order_release );
+        ICompletable* pDependentTask = pDependentCurr->pTaskToRunOnCompletion;
+
+        if( pDependentTask->m_bCanceled.load( std::memory_order_acquire ) )
+        {
+            int32_t expectedState = ICompletable::COMPLETABLE_WAITING;
+            if( pDependentTask->m_State.compare_exchange_strong(
+                    expectedState, ICompletable::COMPLETABLE_IDLE,
+                    std::memory_order_acq_rel, std::memory_order_acquire ) )
+            {
+                CompleteCanceledTask( pDependentTask, threadNum_ );
+            }
+            else if( expectedState == ICompletable::COMPLETABLE_IDLE &&
+                     pDependentTask->m_RunningCount.load( std::memory_order_acquire ) == 0 )
+            {
+                CancelDependencies( pDependentTask, threadNum_ );
+            }
+            continue;
+        }
+
+        int32_t prevDeps = pDependentTask->m_DependenciesCompletedCount.fetch_add( 1, std::memory_order_release );
         ENKI_ASSERT( prevDeps < dependenciesCount );
         if( dependenciesCount == ( prevDeps + 1 ) )
         {
             // reset dependencies
             // only safe to access pDependentCurr here after above fetch_add because this is the thread
             // which calls OnDependenciesComplete after store with memory_order_release
-            pDependentCurr->pTaskToRunOnCompletion->m_DependenciesCompletedCount.store(
+            pDependentTask->m_DependenciesCompletedCount.store(
                 0,
                 std::memory_order_release );
-            pDependentCurr->pTaskToRunOnCompletion->OnDependenciesComplete( this, threadNum_ );
+            pDependentTask->OnDependenciesComplete( this, threadNum_ );
         }
     }
 }
@@ -847,7 +883,14 @@ void TaskScheduler::SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, u
     int prevCount = subTask_.pTask->m_RunningCount.fetch_sub( countToRemove, std::memory_order_acq_rel );
     if( countToRemove-1 + gc_TaskStartCount == prevCount )
     {
-        TaskComplete( subTask_.pTask, false, threadNum_ );
+        if( subTask_.pTask->m_bCanceled.load( std::memory_order_acquire ) )
+        {
+            CompleteCanceledTask( subTask_.pTask, threadNum_ );
+        }
+        else
+        {
+            TaskComplete( subTask_.pTask, false, threadNum_ );
+        }
     }
 
     // WakeThreadsForNewTasks also calls WakeThreadsForTaskCompletion() so do not need to do so above
@@ -893,6 +936,10 @@ void TaskScheduler::AddTaskSetToPipe( ITaskSet* pTaskSet_ )
 {
     ENKI_ASSERT( pTaskSet_->m_RunningCount == 0 );
     InitDependencies( pTaskSet_ );
+    if( !BeginScheduling( pTaskSet_ ) )
+    {
+        return;
+    }
     pTaskSet_->m_RunningCount.store( gc_TaskStartCount, std::memory_order_relaxed );
     AddTaskSetToPipeInt( pTaskSet_, gtl_threadNum );
 }
@@ -917,6 +964,10 @@ void TaskScheduler::AddPinnedTask( IPinnedTask* pTask_ )
 {
     ENKI_ASSERT( pTask_->m_RunningCount == 0 );
     InitDependencies( pTask_ );
+    if( !BeginScheduling( pTask_ ) )
+    {
+        return;
+    }
     pTask_->m_RunningCount = gc_TaskStartCount;
     AddPinnedTaskInt( pTask_ );
 }
@@ -934,9 +985,101 @@ void TaskScheduler::InitDependencies( ICompletable* pCompletable_ )
     while( pDependent )
     {
         InitDependencies( pDependent->pTaskToRunOnCompletion );
+        pDependent->pTaskToRunOnCompletion->m_bCanceled.store( false, std::memory_order_relaxed );
+        pDependent->pTaskToRunOnCompletion->m_DependenciesCompletedCount.store( 0, std::memory_order_relaxed );
         pDependent->pTaskToRunOnCompletion->m_RunningCount.store( gc_TaskStartCount, std::memory_order_relaxed );
+        pDependent->pTaskToRunOnCompletion->m_State.store( ICompletable::COMPLETABLE_WAITING, std::memory_order_release );
         pDependent = pDependent->pNext;
     }
+}
+
+bool TaskScheduler::BeginScheduling( ICompletable* pCompletable_ )
+{
+    if( pCompletable_->m_bCanceled.load( std::memory_order_acquire ) )
+    {
+        return false;
+    }
+
+    pCompletable_->m_bCanceled.store( false, std::memory_order_relaxed );
+    pCompletable_->m_DependenciesCompletedCount.store( 0, std::memory_order_relaxed );
+    pCompletable_->m_State.store( ICompletable::COMPLETABLE_SCHEDULED, std::memory_order_release );
+    return true;
+}
+
+void TaskScheduler::CompleteCanceledTask( ICompletable* pCompletable_, uint32_t threadNum_ )
+{
+    bool bCallWakeThreads = pCompletable_->m_WaitingForTaskCount.load( std::memory_order_acquire );
+    pCompletable_->m_RunningCount.store( 0, std::memory_order_release );
+    pCompletable_->m_State.store( ICompletable::COMPLETABLE_IDLE, std::memory_order_release );
+
+    if( bCallWakeThreads )
+    {
+        WakeThreadsForTaskCompletion();
+    }
+
+    CancelDependencies( pCompletable_, threadNum_ );
+}
+
+void TaskScheduler::CancelDependencies( ICompletable* pCompletable_, uint32_t threadNum_ )
+{
+    Dependency* pDependent = pCompletable_->m_pDependents;
+    while( pDependent )
+    {
+        ICompletable* pDependentTask = pDependent->pTaskToRunOnCompletion;
+        pDependent = pDependent->pNext;
+
+        if( !pDependentTask->m_bCanceled.exchange( true, std::memory_order_acq_rel ) )
+        {
+            int32_t state = pDependentTask->m_State.load( std::memory_order_acquire );
+            if( state == ICompletable::COMPLETABLE_WAITING )
+            {
+                if( pDependentTask->m_State.compare_exchange_strong(
+                        state, ICompletable::COMPLETABLE_IDLE,
+                        std::memory_order_acq_rel, std::memory_order_acquire ) )
+                {
+                    CompleteCanceledTask( pDependentTask, threadNum_ );
+                }
+            }
+        }
+    }
+}
+
+bool TaskScheduler::CancelTask( ICompletable* pCompletable_ )
+{
+    ENKI_ASSERT( pCompletable_ );
+    ENKI_ASSERT( gtl_threadNum != enki::NO_THREAD_NUM );
+    if( pCompletable_->m_bCanceled.exchange( true, std::memory_order_acq_rel ) )
+    {
+        return false;
+    }
+
+    int32_t state = pCompletable_->m_State.load( std::memory_order_acquire );
+    if( state == ICompletable::COMPLETABLE_IDLE &&
+        pCompletable_->m_RunningCount.load( std::memory_order_acquire ) == 0 )
+    {
+        if( !pCompletable_->m_pDependents )
+        {
+            pCompletable_->m_bCanceled.store( false, std::memory_order_release );
+            return false;
+        }
+        CancelDependencies( pCompletable_, gtl_threadNum );
+        return true;
+    }
+
+    if( state == ICompletable::COMPLETABLE_WAITING &&
+        pCompletable_->m_State.compare_exchange_strong(
+            state, ICompletable::COMPLETABLE_IDLE,
+            std::memory_order_acq_rel, std::memory_order_acquire ) )
+    {
+        CompleteCanceledTask( pCompletable_, gtl_threadNum );
+        return true;
+    }
+
+    // Wake both task-completion waiters and worker threads which may be asleep with
+    // canceled partitions still present in a pipe. WakeThreadsForNewTasks also wakes
+    // task-completion waiters so that they can run remaining work or observe completion.
+    WakeThreadsForNewTasks();
+    return true;
 }
 
 
@@ -962,9 +1105,16 @@ void TaskScheduler::RunPinnedTasks( uint32_t threadNum_, uint32_t priority_ )
         pPinnedTaskSet = m_pPinnedTaskListPerThread[ priority_ ][ threadNum_ ].ReaderReadBack();
         if( pPinnedTaskSet )
         {
-            pPinnedTaskSet->Execute();
-            pPinnedTaskSet->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel);
-            TaskComplete( pPinnedTaskSet, true, threadNum_ );
+            if( pPinnedTaskSet->m_bCanceled.load( std::memory_order_acquire ) )
+            {
+                CompleteCanceledTask( pPinnedTaskSet, threadNum_ );
+            }
+            else
+            {
+                pPinnedTaskSet->Execute();
+                pPinnedTaskSet->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel);
+                TaskComplete( pPinnedTaskSet, true, threadNum_ );
+            }
         }
     } while( pPinnedTaskSet );
 }

@@ -478,6 +478,13 @@ void enkiWaitForCompletablePriority( enkiTaskScheduler* pETS_, enkiCompletable* 
     return pETS_->WaitforTask( reinterpret_cast<ICompletable*>( pTask_ ), TaskPriority( maxPriority_ ) );
 }
 
+int enkiCancelCompletable( enkiTaskScheduler* pETS_, enkiCompletable* pTask_ )
+{
+    ENKI_ASSERT( pETS_ );
+    ENKI_ASSERT( pTask_ );
+    return pETS_->CancelTask( reinterpret_cast<ICompletable*>( pTask_ ) ) ? 1 : 0;
+}
+
 enkiDependency* enkiCreateDependency( enkiTaskScheduler* pETS_ )
 {
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
