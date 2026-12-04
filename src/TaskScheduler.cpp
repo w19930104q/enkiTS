@@ -1452,15 +1452,41 @@ void TaskScheduler::SetCustomAllocator( CustomAllocator customAllocator_ )
     m_Config.customAllocator = customAllocator_;
 }
 
-Dependency::Dependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
-    : pTaskToRunOnCompletion( pTaskToRunOnCompletion_ )
-    , pDependencyTask( pDependencyTask_ )
-    , pNext( pDependencyTask->m_pDependents )
+// A dependency can only be set between two distinct, non-NULL tasks which have
+// both completed. Anything else is rejected so a reconnect either fully succeeds
+// or leaves the existing task graph untouched.
+static bool IsDependencyValid( const ICompletable* pDependencyTask_, const ICompletable* pTaskToRunOnCompletion_ )
 {
-    ENKI_ASSERT( pDependencyTask->GetIsComplete() );
-    ENKI_ASSERT( pTaskToRunOnCompletion->GetIsComplete() );
-    pDependencyTask->m_pDependents = this;
-    ++pTaskToRunOnCompletion->m_DependenciesCount;
+    if( NULL == pDependencyTask_ || NULL == pTaskToRunOnCompletion_ )
+    {
+        ENKI_ASSERT( NULL != pDependencyTask_ );
+        ENKI_ASSERT( NULL != pTaskToRunOnCompletion_ );
+        return false;
+    }
+    if( pDependencyTask_ == pTaskToRunOnCompletion_ )
+    {
+        ENKI_ASSERT( pDependencyTask_ != pTaskToRunOnCompletion_ );
+        return false;
+    }
+    if( !pDependencyTask_->GetIsComplete() || !pTaskToRunOnCompletion_->GetIsComplete() )
+    {
+        ENKI_ASSERT( pDependencyTask_->GetIsComplete() );
+        ENKI_ASSERT( pTaskToRunOnCompletion_->GetIsComplete() );
+        return false;
+    }
+    return true;
+}
+
+Dependency::Dependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
+{
+    if( IsDependencyValid( pDependencyTask_, pTaskToRunOnCompletion_ ) )
+    {
+        pTaskToRunOnCompletion = pTaskToRunOnCompletion_;
+        pDependencyTask        = pDependencyTask_;
+        pNext                  = pDependencyTask->m_pDependents;
+        pDependencyTask->m_pDependents = this;
+        ++pTaskToRunOnCompletion->m_DependenciesCount;
+    }
 }
 
 Dependency::Dependency( Dependency&& rhs_ ) noexcept
@@ -1497,16 +1523,26 @@ Dependency::~Dependency()
     ClearDependency();
 }
 
-void Dependency::SetDependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
+bool Dependency::SetDependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
 {
+    if( pDependencyTask == pDependencyTask_ && pTaskToRunOnCompletion == pTaskToRunOnCompletion_ )
+    {
+        // The requested dependency is already in place, nothing to do.
+        return true;
+    }
+    if( !IsDependencyValid( pDependencyTask_, pTaskToRunOnCompletion_ ) )
+    {
+        // Reject the reconnect as a whole: any existing dependency is kept,
+        // so the task graph remains usable.
+        return false;
+    }
     ClearDependency();
-    ENKI_ASSERT( pDependencyTask_->GetIsComplete() );
-    ENKI_ASSERT( pTaskToRunOnCompletion_->GetIsComplete() );
     pDependencyTask = pDependencyTask_;
     pTaskToRunOnCompletion = pTaskToRunOnCompletion_;
     pNext = pDependencyTask->m_pDependents;
     pDependencyTask->m_pDependents = this;
     ++pTaskToRunOnCompletion->m_DependenciesCount;
+    return true;
 }
 
 void Dependency::ClearDependency()

@@ -495,9 +495,13 @@ void enkiDeleteDependency( enkiTaskScheduler* pETS_, enkiDependency* pDependency
     customAllocator.free( pDependency_, sizeof(enkiDependency), customAllocator.userData, ENKI_FILE_AND_LINE );
 }
 
-void enkiSetDependency( enkiDependency* pDependency_, enkiCompletable* pDependencyTask_, enkiCompletable* pTaskToRunOnCompletion_ )
+int enkiSetDependency( enkiDependency* pDependency_, enkiCompletable* pDependencyTask_, enkiCompletable* pTaskToRunOnCompletion_ )
 {
-    pTaskToRunOnCompletion_->SetDependency( *pDependency_, pDependencyTask_ );
+    if( NULL == pDependency_ || NULL == pTaskToRunOnCompletion_ )
+    {
+        return 0;
+    }
+    return pTaskToRunOnCompletion_->SetDependency( *pDependency_, pDependencyTask_ ) ? 1 : 0;
 }
 
 enkiCompletionAction* enkiCreateCompletionAction( enkiTaskScheduler* pETS_, enkiCompletionFunction completionFunctionPreComplete_, enkiCompletionFunction completionFunctionPostComplete_ )

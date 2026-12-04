@@ -378,7 +378,12 @@ ENKITS_API void                enkiDeleteDependency( enkiTaskScheduler* pETS_, e
 
 // Set a dependency between pDependencyTask_ and pTaskToRunOnCompletion_
 // such that when all dependencies of pTaskToRunOnCompletion_ are completed it will run.
-ENKITS_API void                enkiSetDependency(
+// The operation is all-or-nothing: an invalid dependency (a NULL task, a task
+// depending on itself, or a task which has not completed) is rejected and any
+// existing dependency is left untouched. Setting the dependency already in
+// place is a no-op.
+// Returns 1 if the requested dependency is in place after the call, 0 if rejected.
+ENKITS_API int                 enkiSetDependency(
                                     enkiDependency*  pDependency_,
                                     enkiCompletable* pDependencyTask_,
                                     enkiCompletable* pTaskToRunOnCompletion_ );

@@ -116,7 +116,9 @@ namespace enki
         virtual ~ICompletable();
 
         // Dependency helpers, see Dependencies.cpp
-        void SetDependency( Dependency& dependency_, const ICompletable* pDependencyTask_ );
+        // SetDependency is all-or-nothing, see Dependency::SetDependency.
+        // Returns true if the requested dependency is in place after the call.
+        bool SetDependency( Dependency& dependency_, const ICompletable* pDependencyTask_ );
         template<typename D, typename T, int SIZE> void SetDependenciesArr( D& dependencyArray_ , const T(&taskArray_)[SIZE] );
         template<typename D, typename T>           void SetDependenciesArr( D& dependencyArray_, std::initializer_list<T*> taskpList_ );
         template<typename D, typename T, int SIZE> void SetDependenciesArr( D(&dependencyArray_)[SIZE], const T(&taskArray_)[SIZE] );
@@ -237,7 +239,13 @@ namespace enki
         ENKITS_API      Dependency(    const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ );
         ENKITS_API      ~Dependency();
 
-        ENKITS_API void SetDependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ );
+        // Set a dependency such that when pDependencyTask_ completes, pTaskToRunOnCompletion_ can run.
+        // The operation is all-or-nothing: if the requested dependency is invalid
+        // (a NULL task, a task depending on itself, or a task which has not completed)
+        // the call is rejected and any existing dependency is left untouched, so the
+        // task graph remains usable. Setting the dependency already in place is a no-op.
+        // Returns true if the requested dependency is in place after the call.
+        ENKITS_API bool SetDependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ );
         ENKITS_API void ClearDependency();
               ICompletable* GetTaskToRunOnCompletion() { return pTaskToRunOnCompletion; }
         const ICompletable* GetDependencyTask()        { return pDependencyTask; }
@@ -523,10 +531,9 @@ namespace enki
         }
     }
 
-    inline void ICompletable::SetDependency( Dependency& dependency_, const ICompletable* pDependencyTask_ )
+    inline bool ICompletable::SetDependency( Dependency& dependency_, const ICompletable* pDependencyTask_ )
     {
-        ENKI_ASSERT( pDependencyTask_ != this );
-        dependency_.SetDependency( pDependencyTask_, this );
+        return dependency_.SetDependency( pDependencyTask_, this );
     }
 
     template<typename D, typename T, int SIZE>
