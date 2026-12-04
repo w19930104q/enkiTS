@@ -98,6 +98,9 @@ namespace enki
 
 // each software thread gets its own copy of gtl_threadNum, so this is safe to use as a static variable
 static ENKI_THREAD_LOCAL uint32_t  gtl_threadNum             = enki::NO_THREAD_NUM;
+// Active scheduler task executions on this thread. A WaitforTask reached from inside a task is a
+// nested wait and may only drain work belonging to that thread's scheduler slot.
+static ENKI_THREAD_LOCAL uint32_t  gtl_taskExecutionDepth   = 0;
 
 namespace enki
 {
@@ -188,6 +191,12 @@ namespace
             func_( threadnum_ );
         }
     }
+
+    struct TaskExecutionScope
+    {
+        TaskExecutionScope()  { ++gtl_taskExecutionDepth; }
+        ~TaskExecutionScope() { --gtl_taskExecutionDepth; }
+    };
 }
 
 
@@ -587,42 +596,67 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
     {
         // update hint, will preserve value unless actually got task from another thread.
         hintPipeToCheck_io_ = threadToCheck;
-
-        uint32_t partitionSize = subTask.partition.end - subTask.partition.start;
-        if( subTask.pTask->m_RangeToRun < partitionSize )
-        {
-            SubTaskSet taskToRun = SplitTask( subTask, subTask.pTask->m_RangeToRun );
-            uint32_t rangeToSplit = subTask.pTask->m_RangeToRun;
-            if( threadNum_ != threadToCheck )
-            {
-                // task was stolen from another thread
-                // in order to ensure other threads can get enough work we need to split into larger ranges
-                // these larger splits are then stolen and split themselves
-                // otherwise other threads must keep stealing from this thread, which may stall when pipe is full
-                rangeToSplit = std::max( rangeToSplit, (subTask.partition.end - subTask.partition.start) / gc_MaxStolenPartitions );
-            }
-            SplitAndAddTask( threadNum_, subTask, rangeToSplit );
-            taskToRun.pTask->ExecuteRange( taskToRun.partition, threadNum_ );
-            int prevCount = taskToRun.pTask->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel );
-            if( gc_TaskStartCount == prevCount )
-            {
-                TaskComplete( taskToRun.pTask, true, threadNum_ );
-            }
-        }
-        else
-        {
-            // the task has already been divided up by AddTaskSetToPipe, so just run it
-            subTask.pTask->ExecuteRange( subTask.partition, threadNum_ );
-            int prevCount = subTask.pTask->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel );
-            if( gc_TaskStartCount == prevCount )
-            {
-                TaskComplete( subTask.pTask, true, threadNum_ );
-            }
-        }
+        RunObtainedSubTask( threadNum_, subTask, threadToCheck );
     }
 
     return bHaveTask;
+}
 
+void TaskScheduler::RunObtainedSubTask( uint32_t threadNum_, SubTaskSet& subTask_, uint32_t sourceThreadNum_ )
+{
+    uint32_t partitionSize = subTask_.partition.end - subTask_.partition.start;
+    if( subTask_.pTask->m_RangeToRun < partitionSize )
+    {
+        SubTaskSet taskToRun = SplitTask( subTask_, subTask_.pTask->m_RangeToRun );
+        uint32_t rangeToSplit = subTask_.pTask->m_RangeToRun;
+        if( threadNum_ != sourceThreadNum_ )
+        {
+            // task was stolen from another thread
+            // in order to ensure other threads can get enough work we need to split into larger ranges
+            // these larger splits are then stolen and split themselves
+            // otherwise other threads must keep stealing from this thread, which may stall when pipe is full
+            rangeToSplit = std::max( rangeToSplit, (subTask_.partition.end - subTask_.partition.start) / gc_MaxStolenPartitions );
+        }
+        SplitAndAddTask( threadNum_, subTask_, rangeToSplit );
+        {
+            TaskExecutionScope taskExecutionScope;
+            taskToRun.pTask->ExecuteRange( taskToRun.partition, threadNum_ );
+        }
+        int prevCount = taskToRun.pTask->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel );
+        if( gc_TaskStartCount == prevCount )
+        {
+            TaskComplete( taskToRun.pTask, true, threadNum_ );
+        }
+    }
+    else
+    {
+        // the task has already been divided up by AddTaskSetToPipe, so just run it
+        {
+            TaskExecutionScope taskExecutionScope;
+            subTask_.pTask->ExecuteRange( subTask_.partition, threadNum_ );
+        }
+        int prevCount = subTask_.pTask->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel );
+        if( gc_TaskStartCount == prevCount )
+        {
+            TaskComplete( subTask_.pTask, true, threadNum_ );
+        }
+    }
+}
+
+bool TaskScheduler::TryRunOwnedTask( uint32_t threadNum_, uint32_t priority_ )
+{
+    // Nested waits must not steal from another slot's pipe or execute work owned by another
+    // scheduler context. The current slot's pinned tasks and pipe front are always safe to drain.
+    RunPinnedTasks( threadNum_, priority_ );
+
+    SubTaskSet subTask;
+    if( !m_pPipesPerThread[ priority_ ][ threadNum_ ].WriterTryReadFront( &subTask ) )
+    {
+        return false;
+    }
+
+    RunObtainedSubTask( threadNum_, subTask, threadNum_ );
+    return true;
 }
 
 void TaskScheduler::TaskComplete( ICompletable* pTask_, bool bWakeThreads_, uint32_t threadNum_ )
@@ -839,7 +873,10 @@ void TaskScheduler::SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, u
                 ENKI_ASSERT( taskToAdd.partition.end <= taskToAdd.pTask->m_SetSize );
                 subTask_.partition.start = taskToAdd.partition.end;
             }
-            taskToAdd.pTask->ExecuteRange( taskToAdd.partition, threadNum_ );
+            {
+                TaskExecutionScope taskExecutionScope;
+                taskToAdd.pTask->ExecuteRange( taskToAdd.partition, threadNum_ );
+            }
         }
     }
     int32_t countToRemove = upperBoundNumToAdd - numAdded;
@@ -962,7 +999,10 @@ void TaskScheduler::RunPinnedTasks( uint32_t threadNum_, uint32_t priority_ )
         pPinnedTaskSet = m_pPinnedTaskListPerThread[ priority_ ][ threadNum_ ].ReaderReadBack();
         if( pPinnedTaskSet )
         {
-            pPinnedTaskSet->Execute();
+            {
+                TaskExecutionScope taskExecutionScope;
+                pPinnedTaskSet->Execute();
+            }
             pPinnedTaskSet->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel);
             TaskComplete( pPinnedTaskSet, true, threadNum_ );
         }
@@ -974,6 +1014,14 @@ void    TaskScheduler::WaitforTask( const ICompletable* pCompletable_, enki::Tas
     ENKI_ASSERT( gtl_threadNum != enki::NO_THREAD_NUM );
     uint32_t threadNum = gtl_threadNum;
     uint32_t hintPipeToCheck_io = threadNum + 1;    // does not need to be clamped.
+
+    const bool bNestedTaskWait = ( gtl_taskExecutionDepth > 0 );
+    auto runWaitPriorityTask = [&]( int priority_ ) -> bool
+    {
+        return bNestedTaskWait
+            ? TryRunOwnedTask( threadNum, priority_ )
+            : TryRunTask( threadNum, priority_, hintPipeToCheck_io );
+    };
 
     // waiting for a task is equivalent to 'running' for thread state purpose as we may run tasks whilst waiting
     ThreadState prevThreadState = m_pThreadDataStore[threadNum].threadState.load( std::memory_order_relaxed );
@@ -993,7 +1041,7 @@ void    TaskScheduler::WaitforTask( const ICompletable* pCompletable_, enki::Tas
             ++spinCount;
             for( int priority = 0; priority <= priorityOfLowestToRun_; ++priority )
             {
-                if( TryRunTask( threadNum, priority, hintPipeToCheck_io ) )
+                if( runWaitPriorityTask( priority ) )
                 {
                     spinCount = 0; // reset spin as ran a task
                     break;
@@ -1016,7 +1064,7 @@ void    TaskScheduler::WaitforTask( const ICompletable* pCompletable_, enki::Tas
     {
             for( int priority = 0; priority <= priorityOfLowestToRun_; ++priority )
             {
-                if( TryRunTask( threadNum, priority, hintPipeToCheck_io ) )
+                if( runWaitPriorityTask( priority ) )
                 {
                     break;
                 }

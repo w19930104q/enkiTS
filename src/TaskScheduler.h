@@ -350,6 +350,8 @@ namespace enki
         // To run only a subset of tasks, set priorityOfLowestToRun_ to a high priority.
         // Default is lowest priority available.
         // Only wait for child tasks of the current task otherwise a deadlock could occur.
+        // A wait entered from within a task is nested and only drains pinned tasks and task
+        // partitions owned by the current thread slot. Top-level waits retain work stealing.
         // WaitforTask will exit if ShutdownNow() is called even if pCompletable_ is not complete.
         ENKITS_API void            WaitforTask( const ICompletable* pCompletable_, enki::TaskPriority priorityOfLowestToRun_ = TaskPriority(TASK_PRIORITY_NUM - 1) );
 
@@ -444,6 +446,8 @@ namespace enki
         void        RunPinnedTasks( uint32_t threadNum_, uint32_t priority_ );
         bool        TryRunTask( uint32_t threadNum_, uint32_t& hintPipeToCheck_io_ );
         bool        TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_t& hintPipeToCheck_io_ );
+        bool        TryRunOwnedTask( uint32_t threadNum_, uint32_t priority_ );
+        void        RunObtainedSubTask( uint32_t threadNum_, SubTaskSet& subTask_, uint32_t sourceThreadNum_ );
         void        StartThreads();
         void        StopThreads( bool bWait_ );
         void        SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, uint32_t rangeToSplit_ );
