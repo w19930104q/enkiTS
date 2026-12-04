@@ -174,3 +174,10 @@ if( ENKITS_BUILD_C_INTERFACE )
 endif()
 
 endif()
+
+if( ENKITS_BUILD_C_INTERFACE AND UNIX )
+    add_executable( AllocationFailureTest tests/AllocationFailureTest.c )
+    target_link_libraries( AllocationFailureTest enkiTS ${CMAKE_THREAD_LIBS_INIT} )
+    enable_testing()
+    add_test( NAME AllocationFailureTest COMMAND AllocationFailureTest )
+endif()

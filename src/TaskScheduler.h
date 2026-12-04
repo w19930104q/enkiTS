@@ -444,7 +444,7 @@ namespace enki
         void        RunPinnedTasks( uint32_t threadNum_, uint32_t priority_ );
         bool        TryRunTask( uint32_t threadNum_, uint32_t& hintPipeToCheck_io_ );
         bool        TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_t& hintPipeToCheck_io_ );
-        void        StartThreads();
+        bool        StartThreads();
         void        StopThreads( bool bWait_ );
         void        SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, uint32_t rangeToSplit_ );
         void        WakeThreadsForNewTasks();

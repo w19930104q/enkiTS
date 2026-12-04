@@ -318,11 +318,11 @@ void TaskScheduler::TaskingThreadFunction( const ThreadArgs& args_ )
 }
 
 
-void TaskScheduler::StartThreads()
+bool TaskScheduler::StartThreads()
 {
     if( m_bHaveThreads )
     {
-        return;
+        return true;
     }
 
     m_NumThreads = m_Config.numTaskThreadsToCreate + m_Config.numExternalTaskThreads + 1;
@@ -331,14 +331,30 @@ void TaskScheduler::StartThreads()
     {
         m_pPipesPerThread[ priority ]          = NewArray<TaskPipe>( m_NumThreads, ENKI_FILE_AND_LINE );
         m_pPinnedTaskListPerThread[ priority ] = NewArray<PinnedTaskList>( m_NumThreads, ENKI_FILE_AND_LINE );
+        if( nullptr == m_pPipesPerThread[ priority ] ||
+            nullptr == m_pPinnedTaskListPerThread[ priority ] )
+        {
+            StopThreads( true );
+            return false;
+        }
     }
 
     m_pNewTaskSemaphore      = SemaphoreNew();
     m_pTaskCompleteSemaphore = SemaphoreNew();
+    if( nullptr == m_pNewTaskSemaphore || nullptr == m_pTaskCompleteSemaphore )
+    {
+        StopThreads( true );
+        return false;
+    }
 
     // we create one less thread than m_NumThreads as the main thread counts as one
     m_pThreadDataStore   = NewArray<ThreadDataStore>( m_NumThreads, ENKI_FILE_AND_LINE );
     m_pThreads           = NewArray<std::thread>( m_NumThreads, ENKI_FILE_AND_LINE );
+    if( nullptr == m_pThreadDataStore || nullptr == m_pThreads )
+    {
+        StopThreads( true );
+        return false;
+    }
     m_bRunning = true;
     m_bWaitforAllCalled = false;
     m_bShutdownRequested = false;
@@ -361,6 +377,11 @@ void TaskScheduler::StartThreads()
     for( uint32_t threadNum = 0; threadNum < m_NumThreads; ++threadNum )
     {
         m_pThreadDataStore[threadNum].pWaitNewPinnedTaskSemaphore = SemaphoreNew();
+        if( nullptr == m_pThreadDataStore[threadNum].pWaitNewPinnedTaskSemaphore )
+        {
+            StopThreads( true );
+            return false;
+        }
         m_pThreadDataStore[threadNum].rndSeed = threadNum;
     }
 
@@ -445,6 +466,7 @@ void TaskScheduler::StartThreads()
 #endif
 
     m_bHaveThreads = true;
+    return true;
 }
 
 void TaskScheduler::StopThreads( bool bWait_ )
@@ -456,61 +478,92 @@ void TaskScheduler::StopThreads( bool bWait_ )
     m_bShutdownRequested.store( true, std::memory_order_release );
     m_bRunning.store( false, std::memory_order_release );
 
-    if( m_bHaveThreads )
+    bool bHasPipeStorage = false;
+    for( int priority = 0; priority < TASK_PRIORITY_NUM; ++priority )
     {
+        bHasPipeStorage = bHasPipeStorage ||
+            ( nullptr != m_pPipesPerThread[ priority ] ) ||
+            ( nullptr != m_pPinnedTaskListPerThread[ priority ] );
+    }
+    const bool bHasResources = m_bHaveThreads ||
+        ( m_NumThreads > 0 ) ||
+        ( nullptr != m_pThreadDataStore ) ||
+        ( nullptr != m_pThreads ) ||
+        ( nullptr != m_pNewTaskSemaphore ) ||
+        ( nullptr != m_pTaskCompleteSemaphore ) ||
+        bHasPipeStorage;
 
+    if( !bHasResources )
+    {
+        return;
+    }
+
+    if( nullptr != m_pThreadDataStore && nullptr != m_pThreads && m_NumThreads > 0 )
+    {
         // wait for threads to quit before deleting data
         while( bWait_ && m_NumInternalTaskThreadsRunning )
         {
             // keep firing event to ensure all threads pick up state of m_bRunning
-           WakeThreadsForNewTasks();
+            WakeThreadsForNewTasks();
 
-           for( uint32_t threadId = 0; threadId < m_NumThreads; ++threadId )
-           {
-               // send wait for new pinned tasks signal to ensure any waiting are awoken
-               SemaphoreSignal( *m_pThreadDataStore[ threadId ].pWaitNewPinnedTaskSemaphore, 1 );
-           }
+            for( uint32_t threadId = 0; threadId < m_NumThreads; ++threadId )
+            {
+                // send wait for new pinned tasks signal to ensure any waiting are awoken
+                semaphoreid_t* pPinnedSemaphore = m_pThreadDataStore[ threadId ].pWaitNewPinnedTaskSemaphore;
+                if( nullptr != pPinnedSemaphore )
+                {
+                    SemaphoreSignal( *pPinnedSemaphore, 1 );
+                }
+            }
         }
 
-        // detach threads starting with thread GetNumFirstExternalTaskThread() (as 0 is initialization thread).
-        for( uint32_t thread = m_Config.numExternalTaskThreads +  GetNumFirstExternalTaskThread(); thread < m_NumThreads; ++thread )
+        // Join internal task threads. The primary and external slots do not own
+        // enkiTS task threads; partially started arrays may contain default threads.
+        for( uint32_t thread = m_Config.numExternalTaskThreads + GetNumFirstExternalTaskThread();
+             thread < m_NumThreads; ++thread )
         {
-            ENKI_ASSERT( m_pThreads[thread].joinable() );
-            m_pThreads[thread].join();
+            if( m_pThreads[ thread ].joinable() )
+            {
+                m_pThreads[ thread ].join();
+            }
         }
+    }
 
-        // delete any Wait New Pinned Task Semaphores
+    // delete any Wait New Pinned Task Semaphores
+    if( nullptr != m_pThreadDataStore )
+    {
         for( uint32_t threadNum = 0; threadNum < m_NumThreads; ++threadNum )
         {
             SemaphoreDelete( m_pThreadDataStore[threadNum].pWaitNewPinnedTaskSemaphore );
         }
-
-        DeleteArray( m_pThreadDataStore, m_NumThreads, ENKI_FILE_AND_LINE );
-        DeleteArray( m_pThreads, m_NumThreads, ENKI_FILE_AND_LINE );
-        m_pThreadDataStore = 0;
-        m_pThreads = 0;
-
-        SemaphoreDelete( m_pNewTaskSemaphore );
-        m_pNewTaskSemaphore = 0;
-        SemaphoreDelete( m_pTaskCompleteSemaphore );
-        m_pTaskCompleteSemaphore = 0;
-
-        m_bHaveThreads = false;
-        m_NumThreadsWaitingForNewTasks = 0;
-        m_NumThreadsWaitingForTaskCompletion = 0;
-        m_NumInternalTaskThreadsRunning = 0;
-        m_NumExternalTaskThreadsRegistered = 0;
-
-        for( int priority = 0; priority < TASK_PRIORITY_NUM; ++priority )
-        {
-            DeleteArray( m_pPipesPerThread[ priority ], m_NumThreads, ENKI_FILE_AND_LINE );
-            m_pPipesPerThread[ priority ] = NULL;
-            DeleteArray( m_pPinnedTaskListPerThread[ priority ], m_NumThreads, ENKI_FILE_AND_LINE );
-            m_pPinnedTaskListPerThread[ priority ] = NULL;
-        }
-        m_NumThreads = 0;
     }
+
+    DeleteArray( m_pThreadDataStore, m_NumThreads, ENKI_FILE_AND_LINE );
+    DeleteArray( m_pThreads, m_NumThreads, ENKI_FILE_AND_LINE );
+    m_pThreadDataStore = nullptr;
+    m_pThreads = nullptr;
+
+    SemaphoreDelete( m_pNewTaskSemaphore );
+    m_pNewTaskSemaphore = nullptr;
+    SemaphoreDelete( m_pTaskCompleteSemaphore );
+    m_pTaskCompleteSemaphore = nullptr;
+
+    m_bHaveThreads = false;
+    m_NumThreadsWaitingForNewTasks = 0;
+    m_NumThreadsWaitingForTaskCompletion = 0;
+    m_NumInternalTaskThreadsRunning = 0;
+    m_NumExternalTaskThreadsRegistered = 0;
+
+    for( int priority = 0; priority < TASK_PRIORITY_NUM; ++priority )
+    {
+        DeleteArray( m_pPipesPerThread[ priority ], m_NumThreads, ENKI_FILE_AND_LINE );
+        m_pPipesPerThread[ priority ] = nullptr;
+        DeleteArray( m_pPinnedTaskListPerThread[ priority ], m_NumThreads, ENKI_FILE_AND_LINE );
+        m_pPinnedTaskListPerThread[ priority ] = nullptr;
+    }
+    m_NumThreads = 0;
 }
+
 
 bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t& hintPipeToCheck_io_ )
 {
@@ -760,7 +813,7 @@ void TaskScheduler::WakeThreadsForNewTasks()
     int32_t waiting = m_NumThreadsWaitingForNewTasks.load( std::memory_order_relaxed );
     while( waiting > 0 && !m_NumThreadsWaitingForNewTasks.compare_exchange_weak(waiting, 0, std::memory_order_release, std::memory_order_relaxed ) ) {}
 
-    if( waiting > 0 )
+    if( waiting > 0 && nullptr != m_pNewTaskSemaphore )
     {
         SemaphoreSignal( *m_pNewTaskSemaphore, waiting );
     }
@@ -776,7 +829,7 @@ void TaskScheduler::WakeThreadsForTaskCompletion()
     int32_t waiting = m_NumThreadsWaitingForTaskCompletion.load( std::memory_order_relaxed );
     while( waiting > 0 && !m_NumThreadsWaitingForTaskCompletion.compare_exchange_weak(waiting, 0, std::memory_order_release, std::memory_order_relaxed ) ) {}
 
-    if( waiting > 0 )
+    if( waiting > 0 && nullptr != m_pTaskCompleteSemaphore )
     {
         SemaphoreSignal( *m_pTaskCompleteSemaphore, waiting );
     }
@@ -1204,6 +1257,10 @@ template<typename T>
 T* TaskScheduler::NewArray( size_t num_, const char* file_, int line_  )
 {
     T* pRet = (T*)m_Config.customAllocator.alloc( alignof(T), num_*sizeof(T), m_Config.customAllocator.userData, file_, line_ );
+    if( nullptr == pRet )
+    {
+        return nullptr;
+    }
     if( !std::is_trivial<T>::value )
     {
         T* pCurr = pRet;
@@ -1220,6 +1277,10 @@ T* TaskScheduler::NewArray( size_t num_, const char* file_, int line_  )
 template<typename T>
 void TaskScheduler::DeleteArray( T* p_, size_t num_, const char* file_, int line_ )
 {
+    if( nullptr == p_ )
+    {
+        return;
+    }
     if( !std::is_trivially_destructible<T>::value )
     {
         size_t i = num_;
@@ -1437,12 +1498,20 @@ namespace enki
 semaphoreid_t* TaskScheduler::SemaphoreNew()
 {
     semaphoreid_t* pSemaphore = this->Alloc<semaphoreid_t>( ENKI_FILE_AND_LINE );
+    if( nullptr == pSemaphore )
+    {
+        return nullptr;
+    }
     SemaphoreCreate( *pSemaphore );
     return pSemaphore;
 }
 
 void TaskScheduler::SemaphoreDelete( semaphoreid_t* pSemaphore_ )
 {
+    if( nullptr == pSemaphore_ )
+    {
+        return;
+    }
     SemaphoreClose( *pSemaphore_ );
     this->Free( pSemaphore_, ENKI_FILE_AND_LINE );
 }
@@ -1452,15 +1521,27 @@ void TaskScheduler::SetCustomAllocator( CustomAllocator customAllocator_ )
     m_Config.customAllocator = customAllocator_;
 }
 
-Dependency::Dependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
-    : pTaskToRunOnCompletion( pTaskToRunOnCompletion_ )
-    , pDependencyTask( pDependencyTask_ )
-    , pNext( pDependencyTask->m_pDependents )
+static bool IsDependencyLinkValid( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
 {
-    ENKI_ASSERT( pDependencyTask->GetIsComplete() );
-    ENKI_ASSERT( pTaskToRunOnCompletion->GetIsComplete() );
-    pDependencyTask->m_pDependents = this;
-    ++pTaskToRunOnCompletion->m_DependenciesCount;
+    return nullptr != pDependencyTask_ &&
+           nullptr != pTaskToRunOnCompletion_ &&
+           pDependencyTask_ != pTaskToRunOnCompletion_ &&
+           pDependencyTask_->GetIsComplete() &&
+           pTaskToRunOnCompletion_->GetIsComplete();
+}
+
+Dependency::Dependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
+{
+    if( IsDependencyLinkValid( pDependencyTask_, pTaskToRunOnCompletion_ ) )
+    {
+        ENKI_ASSERT( pDependencyTask_->GetIsComplete() );
+        ENKI_ASSERT( pTaskToRunOnCompletion_->GetIsComplete() );
+        pTaskToRunOnCompletion = pTaskToRunOnCompletion_;
+        pDependencyTask        = pDependencyTask_;
+        pNext                  = pDependencyTask->m_pDependents;
+        pDependencyTask->m_pDependents = this;
+        ++pTaskToRunOnCompletion->m_DependenciesCount;
+    }
 }
 
 Dependency::Dependency( Dependency&& rhs_ ) noexcept
@@ -1499,6 +1580,12 @@ Dependency::~Dependency()
 
 void Dependency::SetDependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )
 {
+    if( !IsDependencyLinkValid( pDependencyTask_, pTaskToRunOnCompletion_ ) )
+    {
+        // Reject the new link before clearing the previous one so a failed
+        // allocation or invalid graph edit leaves the existing graph usable.
+        return;
+    }
     ClearDependency();
     ENKI_ASSERT( pDependencyTask_->GetIsComplete() );
     ENKI_ASSERT( pTaskToRunOnCompletion_->GetIsComplete() );

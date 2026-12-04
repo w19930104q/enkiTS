@@ -114,6 +114,10 @@ enkiTaskScheduler* enkiNewTaskScheduler()
     CustomAllocator defaultAllocator;
     enkiTaskScheduler* pETS = (enkiTaskScheduler*)defaultAllocator.alloc(
         alignof(enkiTaskScheduler), sizeof(enkiTaskScheduler), defaultAllocator.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pETS )
+    {
+        return NULL;
+    }
     new(pETS) enkiTaskScheduler;
     return pETS;
 }
@@ -122,6 +126,10 @@ enkiTaskScheduler* enkiNewTaskSchedulerWithCustomAllocator( struct enkiCustomAll
 {
     enkiTaskScheduler* pETS = (enkiTaskScheduler*)customAllocator_.alloc(
         alignof(enkiTaskScheduler), sizeof(enkiTaskScheduler), customAllocator_.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pETS )
+    {
+        return NULL;
+    }
 
     CustomAllocator customAllocatorCpp;
     customAllocatorCpp.alloc      = customAllocator_.alloc;
@@ -204,6 +212,10 @@ void enkiWaitforAllAndShutdown( enkiTaskScheduler* pETS_ )
 
 void enkiDeleteTaskScheduler( enkiTaskScheduler* pETS_ )
 {
+    if( NULL == pETS_ )
+    {
+        return;
+    }
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
     pETS_->~enkiTaskScheduler();
     customAllocator.free( pETS_, sizeof(enkiTaskScheduler), customAllocator.userData, ENKI_FILE_AND_LINE );
@@ -219,6 +231,10 @@ enkiTaskSet* enkiCreateTaskSet( enkiTaskScheduler* pETS_, enkiTaskExecuteRange t
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
     enkiTaskSet* pTask = (enkiTaskSet*)customAllocator.alloc(
         alignof(enkiTaskSet), sizeof(enkiTaskSet), customAllocator.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pTask )
+    {
+        return NULL;
+    }
     new(pTask) enkiTaskSet( taskFunc_ );
 
     return pTask;
@@ -226,6 +242,10 @@ enkiTaskSet* enkiCreateTaskSet( enkiTaskScheduler* pETS_, enkiTaskExecuteRange t
 
 void enkiDeleteTaskSet( enkiTaskScheduler* pETS_, enkiTaskSet* pTaskSet_ )
 {
+    if( NULL == pTaskSet_ )
+    {
+        return;
+    }
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
 
     pTaskSet_->~enkiTaskSet();
@@ -313,12 +333,20 @@ enkiPinnedTask* enkiCreatePinnedTask(enkiTaskScheduler* pETS_, enkiPinnedTaskExe
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
     enkiPinnedTask* pTask = (enkiPinnedTask*)customAllocator.alloc(
         alignof(enkiPinnedTask), sizeof(enkiPinnedTask), customAllocator.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pTask )
+    {
+        return NULL;
+    }
     new(pTask) enkiPinnedTask( taskFunc_, threadNum_ );
     return pTask;
 }
 
 void enkiDeletePinnedTask( enkiTaskScheduler* pETS_, enkiPinnedTask* pPinnedTask_ )
 {
+    if( NULL == pPinnedTask_ )
+    {
+        return;
+    }
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
 
     pPinnedTask_->~enkiPinnedTask();
@@ -456,12 +484,20 @@ enkiCompletable* enkiCreateCompletable( enkiTaskScheduler* pETS_ )
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
     enkiCompletable* pTask = (enkiCompletable*)customAllocator.alloc(
         alignof(enkiCompletable), sizeof(enkiCompletable), customAllocator.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pTask )
+    {
+        return NULL;
+    }
     new(pTask) enkiCompletable();
     return pTask;
 }
 
 void enkiDeleteCompletable( enkiTaskScheduler* pETS_, enkiCompletable* pCompletable_ )
 {
+    if( NULL == pCompletable_ )
+    {
+        return;
+    }
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
 
     pCompletable_->~enkiCompletable();
@@ -483,12 +519,20 @@ enkiDependency* enkiCreateDependency( enkiTaskScheduler* pETS_ )
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
     enkiDependency* pDep = (enkiDependency*)customAllocator.alloc(
         alignof(enkiDependency), sizeof(enkiDependency), customAllocator.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pDep )
+    {
+        return NULL;
+    }
     new(pDep) enkiDependency();
     return pDep;
 }
 
 void enkiDeleteDependency( enkiTaskScheduler* pETS_, enkiDependency* pDependency_ )
 {
+    if( NULL == pDependency_ )
+    {
+        return;
+    }
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
 
     pDependency_->~enkiDependency();
@@ -497,6 +541,10 @@ void enkiDeleteDependency( enkiTaskScheduler* pETS_, enkiDependency* pDependency
 
 void enkiSetDependency( enkiDependency* pDependency_, enkiCompletable* pDependencyTask_, enkiCompletable* pTaskToRunOnCompletion_ )
 {
+    if( NULL == pDependency_ || NULL == pDependencyTask_ || NULL == pTaskToRunOnCompletion_ )
+    {
+        return;
+    }
     pTaskToRunOnCompletion_->SetDependency( *pDependency_, pDependencyTask_ );
 }
 
@@ -505,6 +553,10 @@ enkiCompletionAction* enkiCreateCompletionAction( enkiTaskScheduler* pETS_, enki
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
     enkiCompletionAction* pCA = (enkiCompletionAction*)customAllocator.alloc(
         alignof(enkiCompletionAction), sizeof(enkiCompletionAction), customAllocator.userData, ENKI_FILE_AND_LINE );
+    if( NULL == pCA )
+    {
+        return NULL;
+    }
     new(pCA) enkiCompletionAction();
     pCA->completionFunctionPreComplete = completionFunctionPreComplete_;
     pCA->completionFunctionPostComplete = completionFunctionPostComplete_;
@@ -513,6 +565,10 @@ enkiCompletionAction* enkiCreateCompletionAction( enkiTaskScheduler* pETS_, enki
 
 void enkiDeleteCompletionAction( enkiTaskScheduler* pETS_, enkiCompletionAction* pCompletionAction_ )
 {
+    if( NULL == pCompletionAction_ )
+    {
+        return;
+    }
     CustomAllocator customAllocator = pETS_->GetConfig().customAllocator;
 
     pCompletionAction_->~enkiCompletionAction();
