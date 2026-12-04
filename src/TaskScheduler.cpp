@@ -21,6 +21,8 @@
 #include <type_traits>
 #include <algorithm>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
 
 #if defined __i386__ || defined __x86_64__
 #include "x86intrin.h"
@@ -108,7 +110,35 @@ namespace enki
     };
 
     // we derive class TaskPipe rather than typedef to get forward declaration working easily
-    class TaskPipe : public LockLessMultiReadPipe<gc_PipeSizeLog2, enki::SubTaskSet> {};
+    class TaskPipe : public LockLessMultiReadPipe<gc_PipeSizeLog2, enki::SubTaskSet>
+    {
+    public:
+        mutable std::mutex m_Mutex;
+
+        bool ReaderReadBackLocked( SubTaskSet* pOut )
+        {
+            std::lock_guard<std::mutex> lock( m_Mutex );
+            return ReaderTryReadBack( pOut );
+        }
+
+        bool WriterReadFrontLocked( SubTaskSet* pOut )
+        {
+            std::lock_guard<std::mutex> lock( m_Mutex );
+            return WriterTryReadFront( pOut );
+        }
+
+        bool WriterWriteFrontLocked( const SubTaskSet& in )
+        {
+            std::lock_guard<std::mutex> lock( m_Mutex );
+            return WriterTryWriteFront( in );
+        }
+
+        bool IsPipeEmptyLocked() const
+        {
+            std::lock_guard<std::mutex> lock( m_Mutex );
+            return IsPipeEmpty();
+        }
+    };
 
     enum ThreadState : int32_t
     {
@@ -556,14 +586,19 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
 
     // check for tasks
     SubTaskSet subTask;
-    bool bHaveTask = m_pPipesPerThread[ priority_ ][ threadNum_ ].WriterTryReadFront( &subTask );
+    bool bHaveTask = m_pPipesPerThread[ priority_ ][ threadNum_ ].WriterReadFrontLocked( &subTask );
 
     uint32_t threadToCheckStart = hintPipeToCheck_io_ % m_NumThreads;
     uint32_t threadToCheck      = threadToCheckStart;
     uint32_t checkCount = 0;
+    if( bHaveTask )
+    {
+        // The front read from this thread's own pipe always sources from threadNum_.
+        threadToCheck = threadNum_;
+    }
     if( !bHaveTask )
     {
-        bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderTryReadBack( &subTask );
+        bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderReadBackLocked( &subTask );
         if( !bHaveTask )
         {
             // To prevent many threads checking the same task pipe for work we pseudorandomly distribute
@@ -576,7 +611,7 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
                 threadToCheck = ( threadToCheckOffset + checkCount ) % m_NumThreads;
                 if( threadToCheck != threadNum_ && threadToCheckOffset != threadToCheckStart )
                 {
-                    bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderTryReadBack( &subTask );
+                    bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderReadBackLocked( &subTask );
                 }
                 ++checkCount;
             }
@@ -587,6 +622,21 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
     {
         // update hint, will preserve value unless actually got task from another thread.
         hintPipeToCheck_io_ = threadToCheck;
+
+        TaskPriority effectivePriority = subTask.pTask->GetPriority();
+        if( static_cast<int32_t>( priority_ ) != static_cast<int32_t>( effectivePriority ) )
+        {
+            // This partition was enqueued in an old priority bucket. It has now been
+            // removed from that bucket, so the old queue cannot deliver it again. Move
+            // it to the bucket for the task's current priority.
+            if( TryWriteRelocatedSubTask( threadNum_, effectivePriority, subTask ) )
+            {
+                hintPipeToCheck_io_ = threadNum_;
+                return true;
+            }
+            // The destination pipe is temporarily unavailable; execute the partition
+            // on this thread rather than dropping or duplicating it.
+        }
 
         uint32_t partitionSize = subTask.partition.end - subTask.partition.start;
         if( subTask.pTask->m_RangeToRun < partitionSize )
@@ -623,6 +673,147 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
 
     return bHaveTask;
 
+}
+
+bool TaskScheduler::TryWriteRelocatedSubTask( uint32_t threadNum_, TaskPriority priority_, SubTaskSet& subTask_ )
+{
+    TaskPipe& destinationPipe = m_pPipesPerThread[ static_cast<int32_t>( priority_ ) ][ threadNum_ ];
+    for( uint32_t spin = 0; spin < gc_SpinCount * 4; ++spin )
+    {
+        if( destinationPipe.WriterWriteFrontLocked( subTask_ ) )
+        {
+            return true;
+        }
+        SpinWait( gc_SpinBackOffMultiplier );
+    }
+    return false;
+}
+
+void TaskScheduler::WakePinnedTaskThread( uint32_t threadNum_ )
+{
+    if( !m_bHaveThreads || threadNum_ >= m_NumThreads || m_pThreadDataStore == NULL )
+    {
+        WakeThreadsForNewTasks();
+        return;
+    }
+
+    ThreadState threadState = m_pThreadDataStore[ threadNum_ ].threadState.load( std::memory_order_acquire );
+    if( threadState == ENKI_THREAD_STATE_WAIT_NEW_PINNED_TASKS &&
+        m_pThreadDataStore[ threadNum_ ].pWaitNewPinnedTaskSemaphore != NULL )
+    {
+        SemaphoreSignal( *m_pThreadDataStore[ threadNum_ ].pWaitNewPinnedTaskSemaphore, 1 );
+    }
+    WakeThreadsForNewTasks();
+}
+
+void TaskScheduler::MigrateTaskSetQueues( ITaskSet* pTaskSet_, int32_t newPriority_ )
+{
+    if( !m_bHaveThreads || m_NumThreads == 0 || newPriority_ < 0 || newPriority_ >= TASK_PRIORITY_NUM )
+    {
+        return;
+    }
+
+    for( uint32_t threadNum = 0; threadNum < m_NumThreads; ++threadNum )
+    {
+        for( int32_t oldPriority = 0; oldPriority < TASK_PRIORITY_NUM; ++oldPriority )
+        {
+            TaskPipe& sourcePipe = m_pPipesPerThread[ oldPriority ][ threadNum ];
+            std::vector<SubTaskSet> allEntries;
+            std::vector<SubTaskSet> movedEntries;
+
+            {
+                std::lock_guard<std::mutex> sourceLock( sourcePipe.m_Mutex );
+                SubTaskSet entry;
+                while( sourcePipe.ReaderTryReadBack( &entry ) )
+                {
+                    allEntries.push_back( entry );
+                    if( entry.pTask == pTaskSet_ )
+                    {
+                        movedEntries.push_back( entry );
+                    }
+                }
+
+                sourcePipe.Clear();
+                for( const SubTaskSet& entry : allEntries )
+                {
+                    if( oldPriority == newPriority_ || entry.pTask != pTaskSet_ )
+                    {
+                        ENKI_ASSERT( sourcePipe.WriterTryWriteFront( entry ) );
+                    }
+                }
+            }
+
+            if( oldPriority == newPriority_ || movedEntries.empty() )
+            {
+                continue;
+            }
+
+            TaskPipe& destinationPipe = m_pPipesPerThread[ newPriority_ ][ threadNum ];
+            std::vector<SubTaskSet> failedEntries;
+            {
+                std::lock_guard<std::mutex> destinationLock( destinationPipe.m_Mutex );
+                for( const SubTaskSet& entry : movedEntries )
+                {
+                    if( !destinationPipe.WriterTryWriteFront( entry ) )
+                    {
+                        failedEntries.push_back( entry );
+                    }
+                }
+            }
+
+            if( !failedEntries.empty() )
+            {
+                // The destination fixed-size pipe was full. Put the entries back in the
+                // old bucket with the new priority tag; the dequeue routing path moves
+                // them again when capacity is available or executes them if necessary.
+                std::lock_guard<std::mutex> sourceLock( sourcePipe.m_Mutex );
+                for( const SubTaskSet& entry : failedEntries )
+                {
+                    ENKI_ASSERT( sourcePipe.WriterTryWriteFront( entry ) );
+                }
+            }
+        }
+    }
+}
+
+void TaskScheduler::MigratePinnedTaskQueue( IPinnedTask* pPinnedTask_, int32_t newPriority_ )
+{
+    if( !m_bHaveThreads || m_NumThreads == 0 || pPinnedTask_->threadNum >= m_NumThreads ||
+        newPriority_ < 0 || newPriority_ >= TASK_PRIORITY_NUM )
+    {
+        return;
+    }
+
+    for( int32_t oldPriority = 0; oldPriority < TASK_PRIORITY_NUM; ++oldPriority )
+    {
+        if( oldPriority == newPriority_ )
+        {
+            continue;
+        }
+        PinnedTaskList& sourceList = m_pPinnedTaskListPerThread[ oldPriority ][ pPinnedTask_->threadNum ];
+        if( sourceList.RemoveNode( pPinnedTask_ ) )
+        {
+            m_pPinnedTaskListPerThread[ newPriority_ ][ pPinnedTask_->threadNum ].WriterWriteFront( pPinnedTask_ );
+            break;
+        }
+    }
+}
+
+void TaskScheduler::MigrateTaskPriorityQueues( ICompletable* pTask_, int32_t newPriority_ )
+{
+    if( pTask_ == nullptr || !m_bHaveThreads )
+    {
+        return;
+    }
+
+    if( pTask_->IsPinnedTask() )
+    {
+        MigratePinnedTaskQueue( static_cast<IPinnedTask*>( pTask_ ), newPriority_ );
+    }
+    else if( pTask_->IsTaskSet() )
+    {
+        MigrateTaskSetQueues( static_cast<ITaskSet*>( pTask_ ), newPriority_ );
+    }
 }
 
 void TaskScheduler::TaskComplete( ICompletable* pTask_, bool bWakeThreads_, uint32_t threadNum_ )
@@ -671,7 +862,7 @@ bool TaskScheduler::HaveTasks(  uint32_t threadNum_ )
     {
         for( uint32_t thread = 0; thread < m_NumThreads; ++thread )
         {
-            if( !m_pPipesPerThread[ priority ][ thread ].IsPipeEmpty() )
+            if( !m_pPipesPerThread[ priority ][ thread ].IsPipeEmptyLocked() )
             {
                 return true;
             }
@@ -824,7 +1015,7 @@ void TaskScheduler::SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, u
 
         // add the partition to the pipe
         ++numAdded; ++numNewTasksSinceNotification;
-        if( !m_pPipesPerThread[ subTask_.pTask->m_Priority ][ threadNum_ ].WriterTryWriteFront( taskToAdd ) )
+        if( !m_pPipesPerThread[ static_cast<int32_t>( subTask_.pTask->GetPriority() ) ][ threadNum_ ].WriterWriteFrontLocked( taskToAdd ) )
         {
             --numAdded; // we were unable to add the task
             if( numNewTasksSinceNotification > 1 )
@@ -862,6 +1053,7 @@ TaskSchedulerConfig TaskScheduler::GetConfig() const
 void TaskScheduler::AddTaskSetToPipeInt( ITaskSet* pTaskSet_, uint32_t threadNum_ )
 {
     ENKI_ASSERT( pTaskSet_->m_RunningCount == gc_TaskStartCount );
+    pTaskSet_->m_pTaskScheduler = this;
     ThreadState prevThreadState = m_pThreadDataStore[threadNum_].threadState.load( std::memory_order_relaxed );
     m_pThreadDataStore[threadNum_].threadState.store( ENKI_THREAD_STATE_RUNNING, std::memory_order_relaxed );
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -900,7 +1092,9 @@ void TaskScheduler::AddTaskSetToPipe( ITaskSet* pTaskSet_ )
 void  TaskScheduler::AddPinnedTaskInt( IPinnedTask* pTask_ )
 {
     ENKI_ASSERT( pTask_->m_RunningCount == gc_TaskStartCount );
-    m_pPinnedTaskListPerThread[ pTask_->m_Priority ][ pTask_->threadNum ].WriterWriteFront( pTask_ );
+    pTask_->m_pTaskScheduler = this;
+    int32_t priority = static_cast<int32_t>( pTask_->GetPriority() );
+    m_pPinnedTaskListPerThread[ priority ][ pTask_->threadNum ].WriterWriteFront( pTask_ );
 
     ThreadState statePinnedTaskThread = m_pThreadDataStore[ pTask_->threadNum ].threadState.load( std::memory_order_acquire );
     if( statePinnedTaskThread == ENKI_THREAD_STATE_WAIT_NEW_PINNED_TASKS )
@@ -962,6 +1156,17 @@ void TaskScheduler::RunPinnedTasks( uint32_t threadNum_, uint32_t priority_ )
         pPinnedTaskSet = m_pPinnedTaskListPerThread[ priority_ ][ threadNum_ ].ReaderReadBack();
         if( pPinnedTaskSet )
         {
+            TaskPriority effectivePriority = pPinnedTaskSet->GetPriority();
+            if( static_cast<int32_t>( effectivePriority ) != static_cast<int32_t>( priority_ ) )
+            {
+                // ReaderReadBack() removed the node from the old priority list. Reinsert
+                // the same intrusive node in the list for its current priority.
+                m_pPinnedTaskListPerThread[ static_cast<int32_t>( effectivePriority ) ][ pPinnedTaskSet->threadNum ]
+                    .WriterWriteFront( pPinnedTaskSet );
+                WakePinnedTaskThread( pPinnedTaskSet->threadNum );
+                continue;
+            }
+
             pPinnedTaskSet->Execute();
             pPinnedTaskSet->m_RunningCount.fetch_sub(1,std::memory_order_acq_rel);
             TaskComplete( pPinnedTaskSet, true, threadNum_ );
@@ -986,7 +1191,7 @@ void    TaskScheduler::WaitforTask( const ICompletable* pCompletable_, enki::Tas
         SafeCallback( m_Config.profilerCallbacks.waitForTaskCompleteStart, threadNum );
         // We need to ensure that the task we're waiting on can complete even if we're the only thread,
         // so we clamp the priorityOfLowestToRun_ to no smaller than the task we're waiting for
-        priorityOfLowestToRun_ = std::max( priorityOfLowestToRun_, pCompletable_->m_Priority );
+        priorityOfLowestToRun_ = std::max( priorityOfLowestToRun_, pCompletable_->GetPriority() );
         uint32_t spinCount = 0;
         while( !pCompletable_->GetIsComplete() && GetIsRunningInt() )
         {
@@ -1450,6 +1655,60 @@ void TaskScheduler::SemaphoreDelete( semaphoreid_t* pSemaphore_ )
 void TaskScheduler::SetCustomAllocator( CustomAllocator customAllocator_ )
 {
     m_Config.customAllocator = customAllocator_;
+}
+
+TaskPriority ICompletable::GetPriority() const
+{
+    return m_Priority.load( std::memory_order_acquire );
+}
+
+void ICompletable::SetPriority( TaskPriority priority_ )
+{
+    if( !IsValidTaskPriority( static_cast<int32_t>( priority_ ) ) )
+    {
+        ENKI_ASSERT( false );
+        return;
+    }
+
+    m_Priority.store( priority_, std::memory_order_release );
+    if( m_pTaskScheduler != nullptr )
+    {
+        m_pTaskScheduler->SetTaskPriority( this, priority_ );
+    }
+}
+
+bool TaskScheduler::SetTaskPriority( ICompletable* pTask_, TaskPriority priority_ )
+{
+    if( pTask_ == nullptr || !IsValidTaskPriority( static_cast<int32_t>( priority_ ) ) )
+    {
+        return false;
+    }
+
+    pTask_->m_Priority.store( priority_, std::memory_order_release );
+    pTask_->m_pTaskScheduler = this;
+
+    MigrateTaskPriorityQueues( pTask_, static_cast<int32_t>( priority_ ) );
+
+    uint32_t pinnedThreadNum = pTask_->GetPinnedThreadNum();
+    if( pinnedThreadNum != NO_THREAD_NUM )
+    {
+        WakePinnedTaskThread( pinnedThreadNum );
+    }
+    else
+    {
+        WakeThreadsForNewTasks();
+    }
+    return true;
+}
+
+bool TaskScheduler::BoostTaskPriority( ICompletable* pTask_, TaskPriority priority_ )
+{
+    return SetTaskPriority( pTask_, priority_ );
+}
+
+bool TaskScheduler::PromoteTaskPriority( ICompletable* pTask_, TaskPriority priority_ )
+{
+    return SetTaskPriority( pTask_, priority_ );
 }
 
 Dependency::Dependency( const ICompletable* pDependencyTask_, ICompletable* pTaskToRunOnCompletion_ )

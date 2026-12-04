@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <atomic>
 #include <string.h>
+#include <mutex>
 
 #ifndef ENKI_ASSERT
 #include <assert.h>
@@ -229,6 +230,7 @@ namespace enki
 
         std::atomic<T*> pHead;
         T               tail;
+        mutable std::mutex m_Mutex;
     public:
         LocklessMultiWriteIntrusiveList() : pHead( &tail )
         {
@@ -237,21 +239,53 @@ namespace enki
 
         bool IsListEmpty() const
         {
+            std::lock_guard<std::mutex> lock( m_Mutex );
             return pHead == &tail;
         }
 
         // Add - safe to perform from any thread
         void WriterWriteFront( T* pNode_ )
         {
+            std::lock_guard<std::mutex> lock( m_Mutex );
             ENKI_ASSERT( pNode_ );
             pNode_->pNext = NULL;
             T* pPrev = pHead.exchange( pNode_ );
             pPrev->pNext = pNode_;
         }
 
+        // Remove an arbitrary node which is still linked in this list.
+        // Returns true if the node was present. The node must not be currently
+        // executing or owned by a ReaderReadBack() result.
+        bool RemoveNode( T* pNode_ )
+        {
+            std::lock_guard<std::mutex> lock( m_Mutex );
+            ENKI_ASSERT( pNode_ );
+
+            T* pPrev    = &tail;
+            T* pCurrent = tail.pNext;
+            while( pCurrent != NULL )
+            {
+                if( pCurrent == pNode_ )
+                {
+                    T* pNext = pCurrent->pNext;
+                    pPrev->pNext = pNext;
+                    if( pHead.load( std::memory_order_acquire ) == pCurrent )
+                    {
+                        pHead.store( ( pPrev == &tail ) ? &tail : pPrev, std::memory_order_release );
+                    }
+                    pCurrent->pNext = NULL;
+                    return true;
+                }
+                pPrev    = pCurrent;
+                pCurrent = pCurrent->pNext;
+            }
+            return false;
+        }
+
         // Remove - only thread safe for owner
         T* ReaderReadBack()
         {
+            std::lock_guard<std::mutex> lock( m_Mutex );
             T* pTailPlus1 = tail.pNext;
             if( pTailPlus1 )
             {

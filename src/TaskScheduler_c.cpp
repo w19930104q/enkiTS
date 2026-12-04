@@ -248,13 +248,13 @@ void enkiSetParamsTaskSet( enkiTaskSet* pTaskSet_, enkiParamsTaskSet params_ )
     pTaskSet_->pArgs      = params_.pArgs;
     pTaskSet_->m_SetSize  = params_.setSize;
     pTaskSet_->m_MinRange = params_.minRange;
-    pTaskSet_->m_Priority = TaskPriority( params_.priority );
+    pTaskSet_->SetPriority( TaskPriority( params_.priority ) );
 }
 
 void enkiSetPriorityTaskSet( enkiTaskSet* pTaskSet_, int priority_ )
 {
     ENKI_ASSERT( priority_ < ENKITS_TASK_PRIORITIES_NUM );
-    pTaskSet_->m_Priority = TaskPriority( priority_ );
+    pTaskSet_->SetPriority( TaskPriority( priority_ ) );
 }
 
 void enkiSetArgsTaskSet( enkiTaskSet* pTaskSet_, void* pArgs_ )
@@ -337,13 +337,13 @@ void enkiSetParamsPinnedTask( enkiPinnedTask* pTask_, enkiParamsPinnedTask param
 {
     ENKI_ASSERT( params_.priority < ENKITS_TASK_PRIORITIES_NUM );
     pTask_->pArgs      = params_.pArgs;
-    pTask_->m_Priority = TaskPriority( params_.priority );
+    pTask_->SetPriority( TaskPriority( params_.priority ) );
 }
 
 void enkiSetPriorityPinnedTask( enkiPinnedTask* pTask_, int priority_ )
 {
     ENKI_ASSERT( priority_ < ENKITS_TASK_PRIORITIES_NUM );
-    pTask_->m_Priority = TaskPriority( priority_ );
+    pTask_->SetPriority( TaskPriority( priority_ ) );
 }
 
 void enkiSetArgsPinnedTask( enkiPinnedTask* pTask_, void* pArgs_ )
@@ -476,6 +476,35 @@ void enkiWaitForCompletable( enkiTaskScheduler* pETS_, enkiCompletable* pTask_ )
 void enkiWaitForCompletablePriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int maxPriority_ )
 {
     return pETS_->WaitforTask( reinterpret_cast<ICompletable*>( pTask_ ), TaskPriority( maxPriority_ ) );
+}
+
+int enkiSetTaskPriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int priority_ )
+{
+    if( pETS_ == nullptr || pTask_ == nullptr ||
+        priority_ < 0 || priority_ >= ENKITS_TASK_PRIORITIES_NUM )
+    {
+        return 0;
+    }
+    return pETS_->SetTaskPriority( reinterpret_cast<ICompletable*>( pTask_ ), TaskPriority( priority_ ) ) ? 1 : 0;
+}
+
+int enkiBoostTaskPriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int priority_ )
+{
+    return enkiSetTaskPriority( pETS_, pTask_, priority_ );
+}
+
+int enkiPromoteTaskPriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int priority_ )
+{
+    return enkiSetTaskPriority( pETS_, pTask_, priority_ );
+}
+
+int enkiGetTaskPriority( const enkiCompletable* pTask_ )
+{
+    if( pTask_ == nullptr )
+    {
+        return -1;
+    }
+    return static_cast<int>( reinterpret_cast<const ICompletable*>( pTask_ )->GetPriority() );
 }
 
 enkiDependency* enkiCreateDependency( enkiTaskScheduler* pETS_ )

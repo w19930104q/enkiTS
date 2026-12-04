@@ -43,6 +43,31 @@
 extern "C" {
 #endif
 
+// Keep the C priority numbering identical to enki::TaskPriority in TaskScheduler.h.
+// Smaller numbers are higher priority. The conditional enumerators follow the same
+// ENKITS_TASK_PRIORITIES_NUM ranges as the C++ enum.
+#ifndef ENKITS_TASK_PRIORITIES_NUM
+#define ENKITS_TASK_PRIORITIES_NUM 3
+#endif
+
+enum enkiTaskPriority
+{
+    ENKI_TASK_PRIORITY_HIGH = 0,
+#if ( ENKITS_TASK_PRIORITIES_NUM > 3 )
+    ENKI_TASK_PRIORITY_MED_HI,
+#endif
+#if ( ENKITS_TASK_PRIORITIES_NUM > 2 )
+    ENKI_TASK_PRIORITY_MED,
+#endif
+#if ( ENKITS_TASK_PRIORITIES_NUM > 4 )
+    ENKI_TASK_PRIORITY_MED_LO,
+#endif
+#if ( ENKITS_TASK_PRIORITIES_NUM > 1 )
+    ENKI_TASK_PRIORITY_LOW,
+#endif
+    ENKI_TASK_PRIORITY_NUM
+};
+
 #include <stdint.h>
 #include <stddef.h>
 
@@ -366,6 +391,20 @@ ENKITS_API void                enkiWaitForCompletable( enkiTaskScheduler* pETS_,
 // enkiWaitForCompletablePriority as enkiWaitForCompletable but only runs other tasks with priority <= maxPriority_
 // Only wait for child tasks of the current task otherwise a deadlock could occur.
 ENKITS_API void                enkiWaitForCompletablePriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int maxPriority_ );
+
+// Change the priority of a task after it has been created and submitted.
+// priority_ uses the same numbering as the C++ TaskPriority enum and the
+// ENKI_TASK_PRIORITY_* constants: 0 is highest and ENKI_TASK_PRIORITY_NUM-1
+// is lowest. Unstarted queued work moves to the new priority; work already
+// executing is not preempted. Returns 1 on success and 0 for invalid arguments.
+ENKITS_API int                 enkiSetTaskPriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int priority_ );
+
+// Promotion aliases for enkiSetTaskPriority().
+ENKITS_API int                 enkiBoostTaskPriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int priority_ );
+ENKITS_API int                 enkiPromoteTaskPriority( enkiTaskScheduler* pETS_, enkiCompletable* pTask_, int priority_ );
+
+// Returns the current scheduler priority of a completable.
+ENKITS_API int                 enkiGetTaskPriority( const enkiCompletable* pTask_ );
 
 
 /* ----------------------------   Dependencies  ---------------------------- */

@@ -74,7 +74,7 @@ For cmake, on Windows / Mac OS X / Linux with cmake installed, open a prompt in 
 1. *Braided parallelism* - enkiTS can issue tasks from another task as well as from the thread which created the Task System, and has a simple task interface for both data parallel and task parallelism.
 1. *Up-front Allocation friendly* - enkiTS is designed for zero allocations during scheduling.
 1. *Can pin tasks to a given thread* - enkiTS can schedule a task which will only be run on the specified thread.
-1. *Can set task priorities* - Up to 5 task priorities can be configured via define ENKITS_TASK_PRIORITIES_NUM (defaults to 3). Higher priority tasks are run before lower priority ones.
+1. *Can set and change task priorities* - Up to 5 task priorities can be configured via define ENKITS_TASK_PRIORITIES_NUM (defaults to 3). Higher priority tasks are run before lower priority ones. A task which is still queued can be promoted after submission, moving its unstarted queue entries to the new priority while preserving queue order.
 1. *Can register external threads to use with enkiTS* - Can configure enkiTS with numExternalTaskThreads which can be registered to use with the enkiTS API.
 1. *Custom allocator API* - can configure enkiTS with custom allocators, see [example/CustomAllocator.cpp](example/CustomAllocator.cpp) and [example/CustomAllocator_c.c](example/CustomAllocator_c.c).
 1. *Dependencies* - can set dependendencies between tasks see [example/Dependencies.cpp](example/Dependencies.cpp) and [example/Dependencies_c.c](example/Dependencies_c.c).
@@ -184,6 +184,35 @@ int main(int argc, const char * argv[])
     return 0;
 }
 ```
+
+### Changing a queued task priority
+
+Priority numbers are shared by the C++ `enki::TaskPriority` enum and the C `ENKI_TASK_PRIORITY_*` constants in `TaskScheduler_c.h`: `0` is the highest priority and `ENKITS_TASK_PRIORITIES_NUM - 1` is the lowest.
+
+In C++, call `TaskScheduler::SetTaskPriority()` after adding a task. `ICompletable::SetPriority()` provides the same operation on a task object:
+
+```C++
+g_TS.AddTaskSetToPipe( &audioMixTask );
+
+// The battle has started and the audio mix is now urgent.
+g_TS.SetTaskPriority( &audioMixTask, enki::TASK_PRIORITY_HIGH );
+
+// Or:
+// audioMixTask.SetPriority( enki::TASK_PRIORITY_HIGH );
+
+g_TS.WaitforTask( &audioMixTask );
+```
+
+The C interface provides the same generic operation through `enkiCompletable`:
+
+```C
+enkiAddTaskSet( pETS, pAudioMixTask );
+enkiSetTaskPriority( pETS, enkiGetCompletableFromTaskSet( pAudioMixTask ),
+                     ENKI_TASK_PRIORITY_HIGH );
+enkiWaitForTaskSet( pETS, pAudioMixTask );
+```
+
+Calling `enkiSetPriorityTaskSet()` or `enkiSetPriorityPinnedTask()` after submission also applies the change to the queued task. Work which has already started is cooperative and is not interrupted; only entries which have not begun execution are moved or routed to the new priority.
 
 ### Pinned Tasks usage in C++
 - full example in [example/PinnedTask.cpp](example/PinnedTask.cpp)

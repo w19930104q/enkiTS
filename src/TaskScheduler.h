@@ -103,6 +103,11 @@ namespace enki
         TASK_PRIORITY_NUM
     };
 
+    inline bool IsValidTaskPriority( int32_t priority_ )
+    {
+        return priority_ >= 0 && priority_ < static_cast<int32_t>( TASK_PRIORITY_NUM );
+    }
+
     // ICompletable is a base class used to check for completion.
     // Can be used with dependencies to wait for their completion.
     // Derive from ITaskSet or IPinnedTask for running parallel tasks.
@@ -112,6 +117,19 @@ namespace enki
         bool    GetIsComplete() const {
             return 0 == m_RunningCount.load( std::memory_order_acquire );
         }
+
+        // Returns the priority currently used by the scheduler. m_Priority is atomic
+        // so live promotion is visible to scheduler threads and task code.
+        ENKITS_API TaskPriority GetPriority() const;
+
+        // Sets the configured priority and, if the task has already been submitted,
+        // asks the scheduler to move its unstarted queue entries to the new priority.
+        ENKITS_API void SetPriority( TaskPriority priority_ );
+
+        // Pinned tasks override this to report their fixed scheduler thread.
+        virtual uint32_t GetPinnedThreadNum() const { return NO_THREAD_NUM; }
+        virtual bool IsPinnedTask() const { return false; }
+        virtual bool IsTaskSet() const { return false; }
 
         virtual ~ICompletable();
 
@@ -124,7 +142,7 @@ namespace enki
         template<typename D, typename T, int SIZE> void SetDependenciesVec( D& dependencyVec_, const T(&taskArray_)[SIZE] );
         template<typename D, typename T>           void SetDependenciesVec( D& dependencyVec_, std::initializer_list<T*> taskpList_ );
 
-        TaskPriority                   m_Priority            = TASK_PRIORITY_HIGH;
+        std::atomic<TaskPriority>      m_Priority            { TASK_PRIORITY_HIGH };
     protected:
         // Deriving from an ICompletable and overriding OnDependenciesComplete is advanced use.
         // If you do override OnDependenciesComplete() call:
@@ -135,6 +153,7 @@ namespace enki
         friend class                   TaskScheduler;
         friend class                   Dependency;
         std::atomic<int32_t>           m_RunningCount               = {0};
+        TaskScheduler*                 m_pTaskScheduler             = nullptr;
         std::atomic<int32_t>           m_DependenciesCompletedCount = {0};
         int32_t                        m_DependenciesCount          = 0;
         mutable std::atomic<int32_t>   m_WaitingForTaskCount        = {0};
@@ -146,6 +165,8 @@ namespace enki
     class ITaskSet : public ICompletable
     {
     public:
+        bool IsTaskSet() const override { return true; }
+
         ITaskSet() = default;
         ITaskSet( uint32_t setSize_ )
             : m_SetSize( setSize_ )
@@ -191,6 +212,9 @@ namespace enki
     public:
         IPinnedTask() = default;
         IPinnedTask( uint32_t threadNum_ ) : threadNum(threadNum_) {}  // default is to run a task on main thread
+
+        uint32_t GetPinnedThreadNum() const override { return threadNum; }
+        bool IsPinnedTask() const override { return true; }
 
         // IPinnedTask needs to be non-abstract for intrusive list functionality.
         // Should never be called as is, should be overridden.
@@ -336,6 +360,18 @@ namespace enki
         // should only be called from main thread, or within a task
         ENKITS_API void            AddTaskSetToPipe( ITaskSet* pTaskSet_ );
 
+        // Changes the priority of a submitted task which has not yet started.
+        // Queued entries still in old priority buckets are moved to the new priority
+        // queue. Entries which have already been dequeued and are executing are not
+        // interrupted; a dequeued but not yet executed entry is routed to the new
+        // priority. Returns false for a null task or an invalid priority.
+        ENKITS_API bool            SetTaskPriority( ICompletable* pTask_, TaskPriority priority_ );
+
+        // Explicit promotion alias. priority_ uses the same numbering as TaskPriority:
+        // 0 is highest and TASK_PRIORITY_NUM-1 is lowest.
+        ENKITS_API bool            BoostTaskPriority( ICompletable* pTask_, TaskPriority priority_ );
+        ENKITS_API bool            PromoteTaskPriority( ICompletable* pTask_, TaskPriority priority_ );
+
         // Thread 0 is main thread, otherwise use threadNum
         // Pinned tasks can be added from any thread
         ENKITS_API void            AddPinnedTask( IPinnedTask* pTask_ );
@@ -444,6 +480,11 @@ namespace enki
         void        RunPinnedTasks( uint32_t threadNum_, uint32_t priority_ );
         bool        TryRunTask( uint32_t threadNum_, uint32_t& hintPipeToCheck_io_ );
         bool        TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_t& hintPipeToCheck_io_ );
+        bool        TryWriteRelocatedSubTask( uint32_t threadNum_, TaskPriority priority_, SubTaskSet& subTask_ );
+        void        WakePinnedTaskThread( uint32_t threadNum_ );
+        void        MigrateTaskPriorityQueues( ICompletable* pTask_, int32_t newPriority_ );
+        void        MigrateTaskSetQueues( ITaskSet* pTaskSet_, int32_t newPriority_ );
+        void        MigratePinnedTaskQueue( IPinnedTask* pPinnedTask_, int32_t newPriority_ );
         void        StartThreads();
         void        StopThreads( bool bWait_ );
         void        SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, uint32_t rangeToSplit_ );
